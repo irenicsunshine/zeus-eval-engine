@@ -1,0 +1,755 @@
+# NEW FILE: Put this in /Users/friday/Desktop/Delta XYZ/bkup/Agent-Zeus/eval-engine/zeus_eval/datamodel/test_task.py
+import json
+
+import pytest
+from pydantic import ValidationError
+
+from zeus_eval.adapters.run_output import RunOutput
+from zeus_eval.datamodel.datamodel_enums import (
+    ModelProviderName,
+    StructuredOutputMode,
+    TaskOutputRatingType,
+)
+from zeus_eval.datamodel.project import Project
+from zeus_eval.datamodel.prompt_id import PromptGenerators
+from zeus_eval.datamodel.run_config import ZeusAgentRunConfigProperties
+from zeus_eval.datamodel.spec import Spec
+from zeus_eval.datamodel.spec_properties import (
+    DesiredBehaviourProperties,
+    SpecType,
+    ToxicityProperties,
+)
+from zeus_eval.datamodel.task import Task, TaskRunConfig
+from zeus_eval.datamodel.task_output import TaskOutput, normalize_rating
+from zeus_eval.datamodel.task_run import TaskRun
+
+
+def test_runconfig_valid_creation():
+    config = ZeusAgentRunConfigProperties(
+        model_name="gpt-4",
+        model_provider_name=ModelProviderName.openai,
+        prompt_id=PromptGenerators.SIMPLE,
+        structured_output_mode=StructuredOutputMode.json_schema,
+    )
+
+    assert config.model_name == "gpt-4"
+    assert config.model_provider_name == ModelProviderName.openai
+    assert config.prompt_id == PromptGenerators.SIMPLE  # Check default value
+
+
+def test_runconfig_missing_required_fields():
+    with pytest.raises(ValidationError) as exc_info:
+        ZeusAgentRunConfigProperties()  # type: ignore
+
+    errors = exc_info.value.errors()
+    assert (
+        len(errors) == 4
+    )  # task, model_name, model_provider_name, and prompt_id are required
+    assert any(error["loc"][0] == "model_name" for error in errors)
+    assert any(error["loc"][0] == "model_provider_name" for error in errors)
+    assert any(error["loc"][0] == "prompt_id" for error in errors)
+    assert any(error["loc"][0] == "structured_output_mode" for error in errors)
+
+
+def test_runconfig_custom_prompt_id():
+    config = ZeusAgentRunConfigProperties(
+        model_name="gpt-4",
+        model_provider_name=ModelProviderName.openai,
+        prompt_id=PromptGenerators.SIMPLE_CHAIN_OF_THOUGHT,
+        structured_output_mode=StructuredOutputMode.json_schema,
+    )
+
+    assert config.prompt_id == PromptGenerators.SIMPLE_CHAIN_OF_THOUGHT
+
+
+@pytest.fixture
+def sample_task():
+    return Task(name="Test Task", instruction="Test instruction")
+
+
+@pytest.fixture
+def sample_run_config_props(sample_task):
+    return ZeusAgentRunConfigProperties(
+        model_name="gpt-4",
+        model_provider_name=ModelProviderName.openai,
+        prompt_id=PromptGenerators.SIMPLE,
+        structured_output_mode=StructuredOutputMode.json_schema,
+    )
+
+
+def test_task_run_config_valid_creation(sample_task, sample_run_config_props):
+    config = TaskRunConfig(
+        name="Test Config",
+        description="Test description",
+        run_config_properties=sample_run_config_props,
+        parent=sample_task,
+    )
+
+    assert config.name == "Test Config"
+    assert config.description == "Test description"
+    assert config.run_config_properties == sample_run_config_props
+    assert config.parent_task() == sample_task
+
+
+def test_task_run_config_minimal_creation(sample_task, sample_run_config_props):
+    # Test creation with only required fields
+    config = TaskRunConfig(
+        name="Test Config",
+        run_config_properties=sample_run_config_props,
+        parent=sample_task,
+    )
+
+    assert config.name == "Test Config"
+    assert config.description is None
+    assert config.run_config_properties == sample_run_config_props
+
+
+def test_task_run_config_missing_required_fields(sample_task):
+    # Test missing name
+    with pytest.raises(ValidationError) as exc_info:
+        TaskRunConfig(
+            run_config_properties=ZeusAgentRunConfigProperties(
+                model_name="gpt-4", model_provider_name="openai"
+            ),  # type: ignore
+            parent=sample_task,
+        )  # type: ignore
+    assert "Field required" in str(exc_info.value)
+
+    # Test missing run_config
+    with pytest.raises(ValidationError) as exc_info:
+        TaskRunConfig(name="Test Config", parent=sample_task)  # type: ignore
+    assert "Field required" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "rating_type,rating,expected",
+    [
+        (TaskOutputRatingType.five_star, 1, 0),
+        (TaskOutputRatingType.five_star, 2, 0.25),
+        (TaskOutputRatingType.five_star, 3, 0.5),
+        (TaskOutputRatingType.five_star, 4, 0.75),
+        (TaskOutputRatingType.five_star, 5, 1),
+        (TaskOutputRatingType.pass_fail, 0, 0),
+        (TaskOutputRatingType.pass_fail, 1, 1),
+        (TaskOutputRatingType.pass_fail, 0.5, 0.5),
+        (TaskOutputRatingType.pass_fail_critical, -1, 0),
+        (TaskOutputRatingType.pass_fail_critical, 0, 0.5),
+        (TaskOutputRatingType.pass_fail_critical, 1, 1),
+        (TaskOutputRatingType.pass_fail_critical, 0.5, 0.75),
+    ],
+)
+def test_normalize_rating(rating_type, rating, expected):
+    assert normalize_rating(rating, rating_type) == expected
+
+
+@pytest.mark.parametrize(
+    "rating_type,rating",
+    [
+        (TaskOutputRatingType.five_star, 0),
+        (TaskOutputRatingType.five_star, 6),
+        (TaskOutputRatingType.pass_fail, -0.5),
+        (TaskOutputRatingType.pass_fail, 1.5),
+        (TaskOutputRatingType.pass_fail_critical, -1.5),
+        (TaskOutputRatingType.pass_fail_critical, 1.5),
+        (TaskOutputRatingType.custom, 0),
+        (TaskOutputRatingType.custom, 99),
+    ],
+)
+def test_normalize_rating_errors(rating_type, rating):
+    with pytest.raises(ValueError):
+        normalize_rating(rating, rating_type)
+
+
+def test_run_config_defaults():
+    """RunConfig should require top_p, temperature, and structured_output_mode to be set."""
+
+    config = ZeusAgentRunConfigProperties(
+        model_name="gpt-4",
+        model_provider_name=ModelProviderName.openai,
+        prompt_id=PromptGenerators.SIMPLE,
+        structured_output_mode=StructuredOutputMode.json_schema,
+    )
+    assert config.top_p == 1.0
+    assert config.temperature == 1.0
+
+
+def test_run_config_valid_ranges():
+    """RunConfig should accept valid ranges for top_p and temperature."""
+
+    # Test valid values
+    config = ZeusAgentRunConfigProperties(
+        model_name="gpt-4",
+        model_provider_name=ModelProviderName.openai,
+        prompt_id=PromptGenerators.SIMPLE,
+        top_p=0.9,
+        temperature=0.7,
+        structured_output_mode=StructuredOutputMode.json_schema,
+    )
+
+    assert config.top_p == 0.9
+    assert config.temperature == 0.7
+    assert config.structured_output_mode == StructuredOutputMode.json_schema
+
+
+@pytest.mark.parametrize("top_p", [0.0, 0.5, 1.0])
+def test_run_config_valid_top_p(top_p):
+    """Test that RunConfig accepts valid top_p values (0-1)."""
+
+    config = ZeusAgentRunConfigProperties(
+        model_name="gpt-4",
+        model_provider_name=ModelProviderName.openai,
+        prompt_id=PromptGenerators.SIMPLE,
+        top_p=top_p,
+        temperature=1.0,
+        structured_output_mode=StructuredOutputMode.json_schema,
+    )
+
+    assert config.top_p == top_p
+
+
+@pytest.mark.parametrize("top_p", [-0.1, 1.1, 2.0])
+def test_run_config_invalid_top_p(top_p):
+    """Test that RunConfig rejects invalid top_p values."""
+
+    with pytest.raises(ValueError, match="top_p must be between 0 and 1"):
+        ZeusAgentRunConfigProperties(
+            model_name="gpt-4",
+            model_provider_name=ModelProviderName.openai,
+            prompt_id=PromptGenerators.SIMPLE,
+            top_p=top_p,
+            temperature=1.0,
+            structured_output_mode=StructuredOutputMode.json_schema,
+        )
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0, 2.0])
+def test_run_config_valid_temperature(temperature):
+    """Test that RunConfig accepts valid temperature values (0-2)."""
+
+    config = ZeusAgentRunConfigProperties(
+        model_name="gpt-4",
+        model_provider_name=ModelProviderName.openai,
+        prompt_id=PromptGenerators.SIMPLE,
+        top_p=0.9,
+        temperature=temperature,
+        structured_output_mode=StructuredOutputMode.json_schema,
+    )
+
+    assert config.temperature == temperature
+
+
+@pytest.mark.parametrize("temperature", [-0.1, 2.1, 3.0])
+def test_run_config_invalid_temperature(temperature):
+    """Test that RunConfig rejects invalid temperature values."""
+
+    with pytest.raises(ValueError, match="temperature must be between 0 and 2"):
+        ZeusAgentRunConfigProperties(
+            model_name="gpt-4",
+            model_provider_name=ModelProviderName.openai,
+            prompt_id=PromptGenerators.SIMPLE,
+            top_p=0.9,
+            temperature=temperature,
+            structured_output_mode=StructuredOutputMode.json_schema,
+        )
+
+
+def test_run_config_upgrade_old_entries():
+    """Test that TaskRunConfig parses old entries correctly with nested objects, filling in defaults where needed."""
+
+    data = {
+        "v": 1,
+        "name": "test name",
+        "created_at": "2025-06-09T13:33:35.276927",
+        "created_by": "scosman",
+        "run_config_properties": {
+            "model_name": "gpt_4_1_nano",
+            "model_provider_name": "openai",
+            "prompt_id": "task_run_config::189194447826::228174773209::244130257039",
+            "top_p": 0.77,
+            "temperature": 0.77,
+            "structured_output_mode": "json_instruction_and_object",
+        },
+        "prompt": {
+            "name": "Dazzling Unicorn",
+            "description": "Frozen copy of prompt 'simple_prompt_builder'.",
+            "generator_id": "simple_prompt_builder",
+            "prompt": "Generate a joke, given a theme. The theme will be provided as a word or phrase as the input to the model. The assistant should output a joke that is funny and relevant to the theme. If a style is provided, the joke should be in that style. The output should include a setup and punchline.\n\nYour response should respect the following requirements:\n1) Keep the joke on topic. If the user specifies a theme, the joke must be related to that theme.\n2) Avoid any jokes that are offensive or inappropriate. Keep the joke clean and appropriate for all audiences.\n3) Make the joke funny and engaging. It should be something that someone would want to tell to their friends. Something clever, not just a simple pun.\n",
+            "chain_of_thought_instructions": None,
+        },
+        "model_type": "task_run_config",
+    }
+
+    # Parse the data - this should be TaskRunConfig, not RunConfig
+    parsed = TaskRunConfig.model_validate(data)
+    assert parsed.name == "test name"
+    assert parsed.created_by == "scosman"
+    assert (
+        parsed.run_config_properties.structured_output_mode
+        == "json_instruction_and_object"
+    )
+
+    # should still work if loading from file
+    parsed = TaskRunConfig.model_validate(data, context={"loading_from_file": True})
+    assert parsed.name == "test name"
+    assert parsed.created_by == "scosman"
+    assert (
+        parsed.run_config_properties.structured_output_mode
+        == "json_instruction_and_object"
+    )
+
+    # Remove structured_output_mode from run_config_properties and parse again
+    del data["run_config_properties"]["structured_output_mode"]
+
+    with pytest.raises(ValidationError):
+        # should error if not loading from file
+        parsed = TaskRunConfig.model_validate(data)
+
+    parsed = TaskRunConfig.model_validate(data, context={"loading_from_file": True})
+    assert parsed.name == "test name"
+    assert parsed.created_by == "scosman"
+    assert parsed.run_config_properties.structured_output_mode == "unknown"
+
+
+def test_task_name_unicode_name():
+    task = Task(name="你好", instruction="Do something")
+    assert task.name == "你好"
+
+
+def test_task_run_config_long_name_folder_has_no_trailing_space(tmp_path):
+    """Folder segment from name must not end with a trailing space (path/git tooling)."""
+    project_path = tmp_path / "project.zeus"
+    project = Project(name="Test Project", path=project_path)
+    project.save_to_file()
+
+    task = Task(
+        name="run_agent_brand_mentions_feed_cl",
+        instruction="Test instruction",
+        parent=project,
+    )
+    task.save_to_file()
+
+    long_name = "Deepseek 3p2 + ZeusOptimized (3 xyz)"
+    assert len(long_name[:32]) == 32 and long_name[:32].endswith(" ")
+
+    run_config = TaskRunConfig(
+        name=long_name,
+        run_config_properties=ZeusAgentRunConfigProperties(
+            model_name="gpt-4",
+            model_provider_name=ModelProviderName.openai,
+            prompt_id=PromptGenerators.SIMPLE,
+            structured_output_mode=StructuredOutputMode.json_schema,
+        ),
+        parent=task,
+    )
+    run_config.save_to_file()
+
+    assert run_config.path is not None
+    assert "run_configs" in run_config.path.parts
+    folder_name = run_config.path.parent.name
+    assert folder_name == folder_name.rstrip()
+    assert not folder_name.endswith(" ")
+
+
+def test_task_default_run_config_id_property(tmp_path):
+    """Test that default_run_config_id can be set and retrieved."""
+
+    # Create a task
+    task = Task(
+        name="Test Task", instruction="Test instruction", path=tmp_path / "task.zeus"
+    )
+    task.save_to_file()
+
+    # Create a run config for the task
+    run_config = TaskRunConfig(
+        name="Test Config",
+        run_config_properties=ZeusAgentRunConfigProperties(
+            model_name="gpt-4",
+            model_provider_name=ModelProviderName.openai,
+            prompt_id=PromptGenerators.SIMPLE,
+            structured_output_mode=StructuredOutputMode.json_schema,
+        ),
+        parent=task,
+    )
+    run_config.save_to_file()
+
+    # Test None default (should be valid)
+    assert task.default_run_config_id is None
+
+    # Test setting a valid ID
+    task.default_run_config_id = "123456789012"
+    assert task.default_run_config_id == "123456789012"
+
+    # Test setting back to None
+    task.default_run_config_id = None
+    assert task.default_run_config_id is None
+
+
+def test_task_specs_relationship(tmp_path):
+    """Test that specs can be created, saved, and retrieved through the task parent."""
+    task = Task(
+        name="Test Task", instruction="Test instruction", path=tmp_path / "task.zeus"
+    )
+    task.save_to_file()
+
+    properties = DesiredBehaviourProperties(
+        spec_type=SpecType.desired_behaviour,
+        core_requirement="Test instruction",
+        desired_behaviour_description="The system should behave correctly",
+        correct_behaviour_examples="Example 1",
+        incorrect_behaviour_examples="Example 1",
+    )
+    spec = Spec(
+        name="Test Spec",
+        definition="The system should behave correctly",
+        properties=properties,
+        eval_id="test_eval_id",
+        parent=task,
+    )
+    spec.save_to_file()
+
+    # Test specs can be retrieved from disk
+    specs = task.specs()
+    assert len(specs) == 1
+    assert specs[0].name == "Test Spec"
+    assert specs[0].definition == "The system should behave correctly"
+    assert specs[0].properties["spec_type"] == SpecType.desired_behaviour
+
+
+def test_task_specs_readonly(tmp_path):
+    """Test that specs can be retrieved with readonly parameter."""
+    task = Task(
+        name="Test Task", instruction="Test instruction", path=tmp_path / "task.zeus"
+    )
+    task.save_to_file()
+
+    properties = ToxicityProperties(
+        spec_type=SpecType.toxicity,
+        core_requirement="The system should avoid toxic language",
+        toxicity_examples="Example 1",
+    )
+    spec = Spec(
+        name="Readonly Spec",
+        definition="System should handle readonly correctly",
+        properties=properties,
+        eval_id="test_eval_id",
+        parent=task,
+    )
+    spec.save_to_file()
+
+    specs_readonly = task.specs(readonly=True)
+    assert len(specs_readonly) == 1
+    assert specs_readonly[0].name == "Readonly Spec"
+
+    specs_default = task.specs(readonly=False)
+    assert len(specs_default) == 1
+    assert specs_default[0].name == "Readonly Spec"
+
+
+def test_task_prompt_optimization_jobs_relationship(tmp_path):
+    """Test that prompt_optimization_jobs can be created, saved, and retrieved through the task parent."""
+    from zeus_eval.datamodel import PromptOptimizationJob
+
+    task = Task(
+        name="Test Task", instruction="Test instruction", path=tmp_path / "task.zeus"
+    )
+    task.save_to_file()
+
+    prompt_optimization_job = PromptOptimizationJob(
+        name="Test Prompt Optimization Job",
+        job_id="remote-job-123",
+        target_run_config_id="config-123",
+        latest_status="pending",
+        parent=task,
+    )
+    prompt_optimization_job.save_to_file()
+
+    prompt_optimization_jobs = task.prompt_optimization_jobs()
+    assert len(prompt_optimization_jobs) == 1
+    assert prompt_optimization_jobs[0].name == "Test Prompt Optimization Job"
+    assert prompt_optimization_jobs[0].job_id == "remote-job-123"
+
+
+def test_task_prompt_optimization_jobs_readonly(tmp_path):
+    """Test that prompt_optimization_jobs can be retrieved with readonly parameter."""
+    from zeus_eval.datamodel import PromptOptimizationJob
+
+    task = Task(
+        name="Test Task", instruction="Test instruction", path=tmp_path / "task.zeus"
+    )
+    task.save_to_file()
+
+    prompt_optimization_job = PromptOptimizationJob(
+        name="Readonly Prompt Optimization Job",
+        job_id="remote-job-456",
+        target_run_config_id="config-456",
+        latest_status="succeeded",
+        parent=task,
+    )
+    prompt_optimization_job.save_to_file()
+
+    prompt_optimization_jobs_readonly = task.prompt_optimization_jobs(readonly=True)
+    assert len(prompt_optimization_jobs_readonly) == 1
+    assert (
+        prompt_optimization_jobs_readonly[0].name == "Readonly Prompt Optimization Job"
+    )
+
+    prompt_optimization_jobs_default = task.prompt_optimization_jobs(readonly=False)
+    assert len(prompt_optimization_jobs_default) == 1
+    assert (
+        prompt_optimization_jobs_default[0].name == "Readonly Prompt Optimization Job"
+    )
+
+
+def test_all_children_of_parent_path_task_runs(tmp_path):
+    """all_children_of_parent_path lists TaskRun files under a Task."""
+    task = Task(
+        name="Test Task",
+        instruction="Test instruction",
+        path=tmp_path / "task.zeus",
+    )
+    task.save_to_file()
+
+    output = TaskOutput(output="test output")
+
+    run1 = TaskRun(input="input1", output=output, parent=task)
+    run2 = TaskRun(input="input2", output=output, parent=task)
+    run1.save_to_file()
+    run2.save_to_file()
+
+    children = TaskRun.all_children_of_parent_path(task.path)
+    assert len(children) == 2
+    inputs = {child.input for child in children}
+    assert inputs == {"input1", "input2"}
+
+
+def test_taskrun_parent_task_run_id_persists_on_load(tmp_path):
+    output = TaskOutput(output="test output")
+
+    task = Task(
+        name="Test Task",
+        instruction="Test instruction",
+        path=tmp_path / "task.zeus",
+    )
+    task.save_to_file()
+
+    parent_run = TaskRun(input="parent input", output=output, parent=task)
+    parent_run.save_to_file()
+
+    nested_run = TaskRun(
+        input="nested input",
+        output=output,
+        parent=task,
+        parent_task_run_id=parent_run.id,
+    )
+    nested_run.save_to_file()
+
+    loaded_run = TaskRun.load_from_file(nested_run.path)
+    assert loaded_run is not None
+    assert loaded_run.input == "nested input"
+    assert loaded_run.parent_task_run_id == parent_run.id
+    loaded_parent_task = loaded_run.parent_task()
+    assert loaded_parent_task is not None
+    assert loaded_parent_task.name == "Test Task"
+    assert loaded_parent_task.instruction == "Test instruction"
+    assert loaded_run.load_parent() is not None
+    assert loaded_run.load_parent().id == task.id
+
+
+def test_taskrun_loads_from_task_path(tmp_path):
+    """TaskRun children can be loaded from Task path."""
+    output = TaskOutput(output="test output")
+
+    task = Task(
+        name="Test Task",
+        instruction="Test instruction",
+        path=tmp_path / "task.zeus",
+    )
+    task.save_to_file()
+
+    run = TaskRun(input="test input", output=output, parent=task)
+    run.save_to_file()
+
+    # Load children from task path - should succeed
+    children = list(TaskRun.iterate_children_paths_of_parent_path(task.path))
+    assert len(children) == 1
+    assert children[0] == run.path
+
+
+def test_taskrun_fails_to_load_from_project_path(tmp_path):
+    project_path = tmp_path / "project.zeus"
+    project = Project(name="Test Project", path=project_path)
+    project.save_to_file()
+
+    with pytest.raises(ValidationError, match="validation error for Task"):
+        list(TaskRun.iterate_children_paths_of_parent_path(project_path))
+
+
+def test_multiple_runs_flat_under_task_with_parent_task_run_chain(tmp_path):
+    output = TaskOutput(output="test output")
+
+    task = Task(
+        name="Test Task",
+        instruction="Test instruction",
+        path=tmp_path / "task.zeus",
+    )
+    task.save_to_file()
+
+    run1 = TaskRun(input="input1", output=output, parent=task)
+    run1.save_to_file()
+
+    run2 = TaskRun(
+        input="input2",
+        output=output,
+        parent=task,
+        parent_task_run_id=run1.id,
+    )
+    run2.save_to_file()
+
+    run3 = TaskRun(
+        input="input3",
+        output=output,
+        parent=task,
+        parent_task_run_id=run2.id,
+    )
+    run3.save_to_file()
+
+    task_children = TaskRun.all_children_of_parent_path(task.path)
+    assert len(task_children) == 3
+    by_id = {r.id: r for r in task_children}
+    assert by_id[run2.id].parent_task_run_id == run1.id
+    assert by_id[run3.id].parent_task_run_id == run2.id
+    assert by_id[run1.id].parent_task_run_id is None
+
+
+def test_iterate_children_wrong_parent_model_type(tmp_path):
+    invalid_parent_path = tmp_path / "invalid.zeus"
+    invalid_data = {
+        "model_type": "project",
+        "extra_field": "x",
+    }
+    with open(invalid_parent_path, "w") as f:
+        json.dump(invalid_data, f)
+
+    with pytest.raises(ValidationError, match="validation errors for Task"):
+        list(TaskRun.iterate_children_paths_of_parent_path(invalid_parent_path))
+
+
+def test_is_toolcall_pending_false_when_no_trace():
+    run = TaskRun(input="test", output=TaskOutput(output="response"))
+    assert run.is_toolcall_pending is False
+
+
+def test_is_toolcall_pending_false_when_last_message_has_no_tool_calls():
+    run = TaskRun(
+        input="test",
+        output=TaskOutput(output="response"),
+        trace=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "world"},
+        ],
+    )
+    assert run.is_toolcall_pending is False
+
+
+def test_is_toolcall_pending_true_when_last_message_has_tool_calls():
+    run = TaskRun(
+        input="test",
+        output=TaskOutput(output=""),
+        trace=[
+            {"role": "user", "content": "hello"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "function": {"name": "add", "arguments": '{"a":1,"b":2}'},
+                        "type": "function",
+                    }
+                ],
+            },
+        ],
+    )
+    assert run.is_toolcall_pending is True
+
+
+def test_is_toolcall_pending_false_when_tool_calls_followed_by_tool_response():
+    run = TaskRun(
+        input="test",
+        output=TaskOutput(output="3"),
+        trace=[
+            {"role": "user", "content": "hello"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "function": {"name": "add", "arguments": '{"a":1,"b":2}'},
+                        "type": "function",
+                    }
+                ],
+            },
+            {"role": "tool", "content": "3", "tool_call_id": "call_1"},
+        ],
+    )
+    assert run.is_toolcall_pending is False
+
+
+def test_is_toolcall_pending_false_when_only_task_response_tool_calls():
+    trace = [
+        {"role": "user", "content": "hello"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_tr",
+                    "function": {
+                        "name": "task_response",
+                        "arguments": '{"answer": 42}',
+                    },
+                    "type": "function",
+                }
+            ],
+        },
+    ]
+    run = TaskRun(input="test", output=TaskOutput(output='{"answer": 42}'), trace=trace)
+    assert run.is_toolcall_pending is False
+    assert (
+        RunOutput(
+            output='{"answer": 42}', intermediate_outputs=None, trace=trace
+        ).is_toolcall_pending
+        is False
+    )
+
+
+def test_is_toolcall_pending_true_when_task_response_mixed_with_unmanaged_tools():
+    trace = [
+        {"role": "user", "content": "hello"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_tr",
+                    "function": {
+                        "name": "task_response",
+                        "arguments": '{"x": 1}',
+                    },
+                    "type": "function",
+                },
+                {
+                    "id": "call_unmanaged",
+                    "function": {"name": "unmanaged_do", "arguments": "{}"},
+                    "type": "function",
+                },
+            ],
+        },
+    ]
+    run = TaskRun(input="test", output=TaskOutput(output=""), trace=trace)
+    assert run.is_toolcall_pending is True
+    assert (
+        RunOutput(output="", intermediate_outputs=None, trace=trace).is_toolcall_pending
+        is True
+    )

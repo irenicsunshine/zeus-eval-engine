@@ -1,0 +1,146 @@
+# NEW FILE: Put this in /Users/friday/Desktop/Delta XYZ/bkup/Agent-Zeus/eval-engine/zeus_eval/adapters/adapter_registry.py
+from zeus_eval import datamodel
+from zeus_eval.adapters.ml_model_list import ModelProviderName
+from zeus_eval.adapters.model_adapters.base_adapter import (
+    AdapterConfig,
+    BaseAdapter,
+    SkillsDict,
+)
+from zeus_eval.adapters.model_adapters.litellm_adapter import (
+    LiteLlmAdapter,
+    LiteLlmConfig,
+)
+from zeus_eval.adapters.model_adapters.mcp_adapter import MCPAdapter
+from zeus_eval.adapters.provider_tools import (
+    core_provider,
+    find_user_model,
+    lite_llm_core_config_for_provider,
+)
+from zeus_eval.datamodel.run_config import (
+    ZeusAgentRunConfigProperties,
+    McpRunConfigProperties,
+    as_zeus_agent_run_config,
+)
+from zeus_eval.datamodel.skill import Skill
+from zeus_eval.datamodel.task import RunConfigProperties
+from zeus_eval.datamodel.tool_id import SKILL_TOOL_ID_PREFIX, skill_id_from_tool_id
+from zeus_eval.utils.exhaustive_error import raise_exhaustive_enum_error
+
+
+def load_skills_from_tool_ids(
+    task: datamodel.Task,
+    tool_ids: list[str],
+) -> SkillsDict:
+    """Load Skill objects for any skill tool IDs in the given list.
+
+    Performs a single directory scan of the parent project to resolve all
+    referenced skills at once.
+    """
+    skill_ids = {
+        skill_id_from_tool_id(tid)
+        for tid in tool_ids
+        if tid.startswith(SKILL_TOOL_ID_PREFIX)
+    }
+    if not skill_ids:
+        return {}
+    project = task.parent_project()
+    if project is None:
+        return {}
+    return Skill.from_ids_and_parent_path(skill_ids, project.path)
+
+
+def load_skills_for_task(
+    task: datamodel.Task,
+    run_config: RunConfigProperties,
+) -> SkillsDict:
+    """Pre-load all skills referenced by a run config in a single directory scan.
+
+    Call once at the orchestration layer and pass the result to adapter(s) via
+    AdapterConfig(skills=...).
+    """
+    if run_config.type != "zeus_agent":
+        return {}
+    tool_config = as_zeus_agent_run_config(run_config).tools_config
+    if tool_config is None or tool_config.tools is None:
+        return {}
+    return load_skills_from_tool_ids(task, tool_config.tools)
+
+
+def litellm_core_provider_config(
+    run_config_properties: ZeusAgentRunConfigProperties,
+) -> LiteLlmConfig:
+    # For things like the fine-tune provider, we want to run the underlying provider (e.g. openai)
+    core_provider_name = core_provider(
+        run_config_properties.model_name, run_config_properties.model_provider_name
+    )
+
+    # Resolve openai_compatible_provider_name for providers that need it.
+    # Two cases need this:
+    # 1. user_model_registry entries with custom providers (provider_type="custom")
+    # 2. Legacy openai_compatible providers (model_name format: "provider_name::model_id")
+    openai_compatible_provider_name = None
+    user_model_provider = find_user_model(run_config_properties.model_name)
+    if (
+        user_model_provider
+        and user_model_provider.openai_compatible_provider_name is not None
+    ):
+        openai_compatible_provider_name = (
+            user_model_provider.openai_compatible_provider_name
+        )
+    elif (
+        run_config_properties.model_provider_name == ModelProviderName.openai_compatible
+        and not run_config_properties.model_name.startswith("user_model::")
+    ):
+        # Legacy openai_compatible model ids are "provider_name::model_id". We pull the
+        # provider name out for base_url lookup, but keep the full slug on the run config
+        # so it is faithfully persisted to disk and can be rehydrated later (e.g. on repair).
+        model_id = run_config_properties.model_name
+        if "::" not in model_id:
+            raise ValueError(f"Invalid openai compatible model ID: {model_id}")
+        provider_part, model_part = model_id.split("::", 1)
+        if not provider_part or not model_part:
+            raise ValueError(f"Invalid openai compatible model ID: {model_id}")
+        openai_compatible_provider_name = provider_part
+
+    config = lite_llm_core_config_for_provider(
+        core_provider_name, openai_compatible_provider_name
+    )
+    if config is None:
+        raise ValueError(
+            "Fine tune or custom openai compatible provider is not a core provider. The underlying provider should be used when requesting the adapter litellm config instead."
+        )
+
+    return LiteLlmConfig(
+        run_config_properties=run_config_properties,
+        base_url=config.base_url,
+        default_headers=config.default_headers,
+        additional_body_options=config.additional_body_options or {},
+    )
+
+
+def adapter_for_task(
+    zeus_task: datamodel.Task,
+    run_config_properties: RunConfigProperties,
+    base_adapter_config: AdapterConfig | None = None,
+) -> BaseAdapter:
+    match run_config_properties.type:
+        case "mcp":
+            if not isinstance(run_config_properties, McpRunConfigProperties):
+                raise ValueError("McpRunConfigProperties is required for MCP adapter")
+            return MCPAdapter(
+                task=zeus_task,
+                run_config=run_config_properties,
+                config=base_adapter_config,
+            )
+        case "zeus_agent":
+            if not isinstance(run_config_properties, ZeusAgentRunConfigProperties):
+                raise ValueError(
+                    "ZeusAgentRunConfigProperties is required for LiteLlmAdapter"
+                )
+            return LiteLlmAdapter(
+                zeus_task=zeus_task,
+                config=litellm_core_provider_config(run_config_properties),
+                base_adapter_config=base_adapter_config,
+            )
+        case _:
+            raise_exhaustive_enum_error(run_config_properties.type)

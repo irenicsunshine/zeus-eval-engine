@@ -1,0 +1,9 @@
+{
+  "utilization_report": [
+    "Verify that report_month matches the billing month stated in the source document.",
+    "Verify that total_aircraft_in_report matches the exact fleet count stated in the source document.",
+    "Verify that total_airlines_in_report matches the exact airline count stated in the source document.",
+    "Verify that history_months_covered matches the number of months stated in the source document.",
+    "Verify that history_start and history_end match the history window dates stated in the source document."
+  ]
+}
